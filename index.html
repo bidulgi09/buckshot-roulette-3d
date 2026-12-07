@@ -621,6 +621,7 @@
     let pendingJoinAction = null;
     let joinRetryTimer = null;
     let relayProbeInFlight = false;
+    const activePolls = new Set();
     const roomsMap = new Map();
     const seenPacketIds = new Set();
     let cachedRooms = [];
@@ -709,7 +710,8 @@
     }
 
     async function pollRelayTopic(topic, sinceWindow = '35s') {
-      if (!relayAvailable) return;
+      if (!relayAvailable || activePolls.has(topic)) return;
+      activePolls.add(topic);
       const controller = new AbortController();
       const tid = setTimeout(() => controller.abort(), 3500);
       try {
@@ -752,6 +754,7 @@
         setRelayUnavailable(String(e));
       } finally {
         clearTimeout(tid);
+        activePolls.delete(topic);
       }
     }
 
@@ -960,6 +963,19 @@
     };
 
     function upsertDiscoveredRoom(room) {
+      const currentRoom = roomsMap.get(room.id);
+      if (currentRoom) {
+        const currentUpdatedAt = currentRoom.updatedAt || 0;
+        const incomingUpdatedAt = room.updatedAt || 0;
+        const currentRevision = currentRoom.gameState?.syncRev || 0;
+        const incomingRevision = room.gameState?.syncRev || 0;
+        const sameGameStatus = currentRoom.status === room.status &&
+          currentRoom.gameState && room.gameState;
+        if (currentUpdatedAt > incomingUpdatedAt ||
+            (sameGameStatus && currentUpdatedAt === incomingUpdatedAt && currentRevision > incomingRevision)) {
+          return;
+        }
+      }
       roomsMap.set(room.id, room);
       saveRoomToLocalStorage(room);
       cachedRooms = Array.from(roomsMap.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
@@ -2592,6 +2608,13 @@
 
     window.confirmSelectedItem = async function () {
       if (state.selectedItemIdx === null) return;
+      if (!canActOnline()) {
+        state.selectedItemIdx = null;
+        document.getElementById('item-popover').classList.add('hidden');
+        showTicker('⚠️ 내 턴에만 아이템을 사용할 수 있습니다.');
+        renderHud();
+        return;
+      }
       const slotIdx = state.selectedItemIdx;
       const me = getMyPlayer();
       const itemId = me.items[slotIdx];
@@ -2604,6 +2627,26 @@
     };
 
     async function executeItemUsage(user, slotIdx, itemId, isStolen = false) {
+      if (state.mode === 'online' && !isStolen) {
+        if (!canActOnline() || !currentRoomId || user.uid !== currentUserId ||
+            slotIdx === null || user.items[slotIdx] !== itemId) {
+          showTicker('⚠️ 내 턴에만 아이템을 사용할 수 있습니다.');
+          renderHud();
+          return;
+        }
+
+        state.selectedItemIdx = null;
+        state.isProcessing = true;
+        dispatchRoomAction(currentRoomId, {
+          type: 'USE_ITEM',
+          uid: currentUserId,
+          slotIdx,
+          itemId
+        });
+        renderHud();
+        return;
+      }
+
       const curHp = Number(user.hp) || 0;
       const maxHp = Number(user.maxHp) || 4;
       user.hp = curHp;
@@ -2836,7 +2879,7 @@
     }
 
     window.stealOpponentItem = async function (victimUid, itemIdx) {
-      if (!state.stealingMode) return;
+      if (!state.stealingMode || !canActOnline()) return;
       const victim = state.players.find(p => p.uid === victimUid);
       if (!victim) return;
       const itemId = victim.items[itemIdx];
@@ -2871,7 +2914,7 @@
     };
 
     window.applyJammerToPlayer = async function (targetUid) {
-      if (!state.jammerTargetingMode) return;
+      if (!state.jammerTargetingMode || !canActOnline()) return;
       const target = state.players.find(p => p.uid === targetUid);
       if (!target) return;
       state.jammerTargetingMode = false;
@@ -2961,15 +3004,21 @@
     };
 
     window.fireAtTarget = async function (targetUid) {
-      if (state.isProcessing) return;
+      if (!canActOnline()) {
+        showTicker('⚠️ 내 턴에만 발사할 수 있습니다.');
+        return;
+      }
+      const current = getCurrentPlayer();
+      const targetPlayer = state.players.find(p => p.uid === targetUid && !p.dead);
+      if (!current || !targetPlayer || !state.shells.length) return;
       state.isProcessing = true;
       state.shotgunPickedUp = false;
       state.stealingMode = false;
       state.jammerTargetingMode = false;
       document.getElementById('shotgun-action-panel').classList.add('hidden');
 
-      const shooter = getCurrentPlayer();
-      const target = state.players.find(p => p.uid === targetUid);
+      const shooter = current;
+      const target = targetPlayer;
       const isSelf = shooter.uid === target.uid;
       const shell = state.shells.shift();
       const dmg = state.sawedOff ? 2 : 1;
@@ -3316,6 +3365,18 @@
        10. COMPACT HUD RENDERING, HEAL VISUALS & GUIDE MODAL
     ----------------------------------------------------------- */
     function getCurrentPlayer() { return state.players[state.currentTurnIdx]; }
+    function canActOnline() {
+      if (state.mode !== 'online') return !state.isProcessing;
+      const me = state.players.find(p => p.uid === currentUserId);
+      const current = getCurrentPlayer();
+      return Boolean(
+        !state.isProcessing &&
+        !me?.dead &&
+        current?.uid === currentUserId &&
+        currentRoomId
+      );
+    }
+
     function getMyPlayer() {
       if (state.mode === 'sp') return state.players[0];
       return state.players.find(p => p.uid === currentUserId) || state.players[0];
