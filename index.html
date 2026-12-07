@@ -620,6 +620,8 @@
     let pendingJoinRoom = null;
     let pendingJoinAction = null;
     let joinRetryTimer = null;
+    let pendingOnlineAction = null;
+    let pendingOnlineActionTimer = null;
     let relayProbeInFlight = false;
     const activePolls = new Set();
     const roomsMap = new Map();
@@ -1059,6 +1061,12 @@
       if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
       hostHeartbeatTimer = setInterval(() => {
         if (hostedRoomState && hostedRoomState.hostId === currentUserId) {
+          if (hostedRoomState.status === 'playing' &&
+              hostedRoomState.gameState &&
+              hostedRoomState.gameState.shells.length === 0) {
+            hostReloadOnlineChamber(hostedRoomState, '탄창이 비어 있어 재장전합니다.');
+            return;
+          }
           hostedRoomState.updatedAt = Date.now();
           broadcastHostedRoom(hostedRoomState);
         }
@@ -1459,15 +1467,18 @@
       const gs = room.gameState;
       const currPlayer = gs.players[gs.currentTurnIdx];
       if (!currPlayer || currPlayer.uid !== action.uid || currPlayer.dead) return;
+      if (gs.pendingStealUid === currPlayer.uid && action.type !== 'STEAL_ITEM') return;
 
       if (action.type === 'USE_ITEM') {
         hostApplyItemUsage(room, currPlayer, action.slotIdx, action.itemId, false);
       } else if (action.type === 'STEAL_ITEM') {
+        if (gs.pendingStealUid !== currPlayer.uid) return;
         const victim = gs.players.find(p => p.uid === action.victimUid && !p.dead);
         if (!victim) return;
         const stolenId = victim.items[action.itemIdx];
         if (!stolenId || stolenId === 'adrenaline') return;
         victim.items.splice(action.itemIdx, 1);
+        gs.pendingStealUid = null;
         gs.ticker = `💉 ${currPlayer.name}이(가) ${victim.name}의 [${ITEM_DEFS[stolenId].name}]을(를) 훔쳐 사용합니다!`;
         hostApplyItemUsage(room, currPlayer, null, stolenId, true);
       } else if (action.type === 'JAM_PLAYER') {
@@ -1494,6 +1505,7 @@
         if (itemId && user.items[slotIdx] !== itemId) return;
         const actualItemId = user.items[slotIdx];
         if ((actualItemId === 'cigarette' || actualItemId === 'medicine') && curHp >= maxHp) {
+          gs.syncRev = (gs.syncRev || 0) + 1;
           gs.ticker = `⚠️ ${user.name}: 이미 최대 체력입니다!`;
           broadcastHostedRoom(room);
           return;
@@ -1601,7 +1613,15 @@
           break;
         }
         case 'adrenaline': {
-          tickerMsg = `💉 ${user.name}이(가) 아드레날린을 투여했습니다!`;
+          const hasStealable = gs.players.some(
+            p => p.uid !== user.uid && !p.dead && p.items.some(it => it !== 'adrenaline')
+          );
+          if (hasStealable) {
+            gs.pendingStealUid = user.uid;
+            tickerMsg = `💉 ${user.name}이(가) 아드레날린을 투여했습니다! 상대 아이템을 고르세요.`;
+          } else {
+            tickerMsg = `💉 훔칠 수 있는 상대 아이템이 없습니다!`;
+          }
           break;
         }
       }
@@ -1613,7 +1633,11 @@
     function hostApplyShotgunFire(room, shooter, targetUid) {
       const gs = room.gameState;
       const target = gs.players.find(p => p.uid === targetUid && !p.dead);
-      if (!target || gs.shells.length === 0) return;
+      if (!target) return;
+      if (gs.shells.length === 0) {
+        hostReloadOnlineChamber(room, '탄창이 비어 있어 재장전합니다.');
+        return;
+      }
 
       const isSelf = shooter.uid === target.uid;
       const shell = gs.shells.shift();
@@ -1644,11 +1668,13 @@
       const { shells, liveCount, blankCount } = generateShells(4, 8);
       gs.shells = shells;
       gs.sawedOff = false;
+      gs.pendingStealUid = null;
       gs.syncRev = (gs.syncRev || 0) + 1;
       gs.players.forEach(p => {
         p.hp = Number(p.hp) || 0;
         p.maxHp = Number(p.maxHp) || 4;
         if (!p.dead) {
+          if (!Array.isArray(p.items)) p.items = [];
           for (let i = 0; i < 2; i++) {
             if (p.items.length < 8) p.items.push(MP_POOL[Math.floor(Math.random() * MP_POOL.length)]);
           }
@@ -1692,6 +1718,9 @@
       }
 
       const fullMsg = skipNotes.length ? `${tickerMsg} (${skipNotes.join(' ')})` : tickerMsg;
+      if (gs.pendingStealUid && gs.players[gs.currentTurnIdx]?.uid !== gs.pendingStealUid) {
+        gs.pendingStealUid = null;
+      }
       if (lastEvent) gs.lastEvent = lastEvent;
 
       if (gs.shells.length === 0) {
@@ -2343,7 +2372,8 @@
       lastLoadId: null,
       lastHealId: null,
       localSyncRev: 0,
-      optimisticUntil: 0
+      optimisticUntil: 0,
+      serverSyncRev: 0
     };
 
     function escapeHtml(str) {
@@ -2637,6 +2667,7 @@
 
         state.selectedItemIdx = null;
         state.isProcessing = true;
+        beginPendingOnlineAction();
         dispatchRoomAction(currentRoomId, {
           type: 'USE_ITEM',
           uid: currentUserId,
@@ -2890,13 +2921,12 @@
       }
 
       state.stealingMode = false;
-      renderHud();
 
       if (state.mode === 'online' && currentRoomId) {
-        victim.items.splice(itemIdx, 1);
+        beginPendingOnlineAction();
+        state.isProcessing = true;
         const thief = getMyPlayer();
-        showTicker(`💉 ${thief.name}이(가) ${victim.name}의 [${ITEM_DEFS[itemId].name}]을(를) 훔쳐 사용합니다!`);
-        sync3DTableItems();
+        showTicker(`💉 ${thief.name}이(가) ${victim.name}의 아이템을 훔치는 중...`);
         renderHud();
         dispatchRoomAction(currentRoomId, {
           type: 'STEAL_ITEM',
@@ -2907,6 +2937,7 @@
         return;
       }
 
+      renderHud();
       victim.items.splice(itemIdx, 1);
       const thief = getMyPlayer();
       showTicker(`💉 ${thief.name}이(가) ${victim.name}의 [${ITEM_DEFS[itemId].name}]을(를) 훔쳐 사용합니다!`);
@@ -2918,17 +2949,21 @@
       const target = state.players.find(p => p.uid === targetUid);
       if (!target) return;
       state.jammerTargetingMode = false;
-      target.skipped = true;
       sfx.playClick(380);
       const msg = `📡 ${getMyPlayer().name}이(가) ${target.name}에게 재머를 사용해 다음 턴을 차단했습니다!`;
       showTicker(msg);
-      renderHud();
       if (state.mode === 'online' && currentRoomId) {
+        beginPendingOnlineAction();
+        state.isProcessing = true;
+        renderHud();
         dispatchRoomAction(currentRoomId, {
           type: 'JAM_PLAYER',
           uid: currentUserId,
           targetUid
         });
+      } else {
+        target.skipped = true;
+        renderHud();
       }
     };
 
@@ -3011,6 +3046,7 @@
       const current = getCurrentPlayer();
       const targetPlayer = state.players.find(p => p.uid === targetUid && !p.dead);
       if (!current || !targetPlayer || !state.shells.length) return;
+      if (state.mode === 'online') beginPendingOnlineAction();
       state.isProcessing = true;
       state.shotgunPickedUp = false;
       state.stealingMode = false;
@@ -3020,10 +3056,11 @@
       const shooter = current;
       const target = targetPlayer;
       const isSelf = shooter.uid === target.uid;
-      const shell = state.shells.shift();
+      const onlineShot = state.mode === 'online';
+      const shell = onlineShot ? state.shells[0] : state.shells.shift();
       const dmg = state.sawedOff ? 2 : 1;
 
-      state.sawedOff = false;
+      if (!onlineShot) state.sawedOff = false;
       state.dealerKnownShell = null;
       const nextHints = {};
       Object.keys(state.dealerPhoneHints).forEach(k => {
@@ -3050,14 +3087,14 @@
           document.body.classList.add('shake-now');
           shotgunTargetPos.z += shooter.isAI ? -0.45 : 0.45;
 
-          target.hp = Math.max(0, (Number(target.hp) || 0) - dmg);
+          if (!onlineShot) target.hp = Math.max(0, (Number(target.hp) || 0) - dmg);
           resultMsg = `💥 탕!! 실탄 발사! ${target.name}에게 ${dmg} 데미지!`;
 
           if (state.mode === 'sp' && state.round === 3 && target.hp <= 2 && target.hp > 0 && !target.suddenDeath) {
             target.suddenDeath = true;
             resultMsg += ` ⚠️ ${target.name} 제세동기 차단!`;
           }
-          if (target.hp === 0) target.dead = true;
+          if (!onlineShot && target.hp === 0) target.dead = true;
         } else {
           sfx.playClick(840);
           triggerFlash('rgba(41, 151, 255, 0.24)');
@@ -3306,6 +3343,15 @@
       state.turnDirection = gs.turnDirection || 1;
       state.shells = gs.shells || [];
       state.sawedOff = !!gs.sawedOff;
+      state.serverSyncRev = gs.syncRev || 0;
+
+      if (pendingOnlineAction) {
+        const actionConfirmed =
+          state.serverSyncRev > pendingOnlineAction.syncRev ||
+          state.currentTurnIdx !== pendingOnlineAction.turnIdx ||
+          room.status !== 'playing';
+        if (actionConfirmed) clearPendingOnlineAction();
+      }
 
       if (gs.lastHeal && gs.lastHeal.id !== state.lastHealId) {
         state.lastHealId = gs.lastHeal.id;
@@ -3343,10 +3389,13 @@
       if (gs.ticker && !isStaleLocalEcho) showTicker(gs.ticker);
 
       const curr = getCurrentPlayer();
-      state.isProcessing = isSpectator || !curr || curr.uid !== currentUserId;
+      state.isProcessing = isSpectator || !curr || curr.uid !== currentUserId ||
+        pendingOnlineAction !== null;
       if (state.isProcessing) {
         state.stealingMode = false;
         state.jammerTargetingMode = false;
+      } else {
+        state.stealingMode = gs.pendingStealUid === currentUserId;
       }
 
       resetShotgun3DPose();
@@ -3375,6 +3424,35 @@
         current?.uid === currentUserId &&
         currentRoomId
       );
+    }
+
+    function beginPendingOnlineAction() {
+      if (state.mode !== 'online') return;
+      clearPendingOnlineAction();
+      const actionId = `${currentUserId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      pendingOnlineAction = {
+        id: actionId,
+        syncRev: state.serverSyncRev || 0,
+        turnIdx: state.currentTurnIdx
+      };
+      pendingOnlineActionTimer = setTimeout(() => {
+        if (!pendingOnlineAction || pendingOnlineAction.id !== actionId) return;
+        pendingOnlineAction = null;
+        pendingOnlineActionTimer = null;
+        const current = getCurrentPlayer();
+        const me = state.players.find(p => p.uid === currentUserId);
+        state.isProcessing = !current || current.uid !== currentUserId || !me || me.dead;
+        showTicker('⚠️ 서버 응답이 없어 상태를 다시 확인하고 있습니다.');
+        renderHud();
+      }, 10000);
+    }
+
+    function clearPendingOnlineAction() {
+      pendingOnlineAction = null;
+      if (pendingOnlineActionTimer) {
+        clearTimeout(pendingOnlineActionTimer);
+        pendingOnlineActionTimer = null;
+      }
     }
 
     function getMyPlayer() {
